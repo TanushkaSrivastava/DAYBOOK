@@ -1,10 +1,10 @@
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
-import { eq, desc } from 'drizzle-orm';
+import { eq, and, desc } from 'drizzle-orm';
 import { db } from '../../config/db.js';
 import { grievances } from '../../db/schema.js';
 
-// 1. SUBMIT ANONYMOUS GRIEVANCE (NO USER ID STORED)
+// 1. SUBMIT ANONYMOUS GRIEVANCE (SCOPED TO UNIVERSITY, ZERO USER ID STORED)
 export const submitGrievance = async (req, res) => {
   try {
     const { category, description, pin } = req.body;
@@ -16,6 +16,7 @@ export const submitGrievance = async (req, res) => {
     const pinHash = await bcrypt.hash(String(pin), 10);
 
     const [created] = await db.insert(grievances).values({
+      universityId: req.user.universityId,
       trackingId,
       pinHash,
       category: category.toUpperCase(),
@@ -72,7 +73,7 @@ export const trackGrievance = async (req, res) => {
   }
 };
 
-// 3. LIST ALL GRIEVANCES (ADMIN ONLY)
+// 3. LIST ALL GRIEVANCES (ADMIN ONLY - SAME UNIVERSITY ONLY)
 export const getAllGrievances = async (req, res) => {
   try {
     const list = await db
@@ -86,6 +87,7 @@ export const getAllGrievances = async (req, res) => {
         createdAt: grievances.createdAt,
       })
       .from(grievances)
+      .where(eq(grievances.universityId, req.user.universityId))
       .orderBy(desc(grievances.createdAt));
 
     res.json({ grievances: list });
@@ -95,7 +97,7 @@ export const getAllGrievances = async (req, res) => {
   }
 };
 
-// 4. UPDATE STATUS / RESPOND (ADMIN ONLY)
+// 4. UPDATE STATUS / RESPOND (ADMIN ONLY - SAME UNIVERSITY ONLY)
 export const respondToGrievance = async (req, res) => {
   try {
     const id = Number(req.params.id);
@@ -108,10 +110,10 @@ export const respondToGrievance = async (req, res) => {
     const [updated] = await db
       .update(grievances)
       .set({ status, adminResponse: adminResponse || null })
-      .where(eq(grievances.id, id))
+      .where(and(eq(grievances.id, id), eq(grievances.universityId, req.user.universityId)))
       .returning();
 
-    if (!updated) return res.status(404).json({ error: 'Grievance not found.' });
+    if (!updated) return res.status(404).json({ error: 'Grievance not found in your university.' });
 
     res.json({ message: 'Grievance updated.', grievance: updated });
   } catch (err) {

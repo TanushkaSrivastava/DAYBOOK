@@ -1,14 +1,14 @@
-import { eq, desc, and, gte } from 'drizzle-orm';
+import { eq, desc, and } from 'drizzle-orm';
 import { db } from '../../config/db.js';
 import { resources, bookings, users } from '../../db/schema.js';
 
-// 1. GET ALL ACTIVE LABS / ROOMS / EQUIPMENT
+// 1. GET ALL ACTIVE LABS / ROOMS / EQUIPMENT (UNIVERSITY-SCOPED)
 export const getResources = async (req, res) => {
   try {
     const list = await db
       .select()
       .from(resources)
-      .where(eq(resources.isActive, true));
+      .where(and(eq(resources.universityId, req.user.universityId), eq(resources.isActive, true)));
     res.json({ resources: list });
   } catch (err) {
     console.error(err);
@@ -16,7 +16,7 @@ export const getResources = async (req, res) => {
   }
 };
 
-// 2. CREATE A NEW LAB / ROOM (ADMIN ONLY)
+// 2. CREATE A NEW LAB / ROOM (ADMIN ONLY - UNIVERSITY-SCOPED)
 export const createResource = async (req, res) => {
   try {
     const { name, type, capacity, location } = req.body;
@@ -25,6 +25,7 @@ export const createResource = async (req, res) => {
     }
 
     const [created] = await db.insert(resources).values({
+      universityId: req.user.universityId,
       name,
       type: type.toUpperCase(),
       capacity: capacity ? Number(capacity) : null,
@@ -38,13 +39,23 @@ export const createResource = async (req, res) => {
   }
 };
 
-// 3. BOOK A SLOT (WITH GIST DOUBLE-BOOKING PROTECTION)
+// 3. BOOK A SLOT (UNIVERSITY-VERIFIED + GIST DOUBLE-BOOKING PROTECTION)
 export const createBooking = async (req, res) => {
   try {
     const { resourceId, startTime, endTime, purpose } = req.body;
 
     if (!resourceId || !startTime || !endTime || !purpose) {
       return res.status(400).json({ error: 'resourceId, startTime, endTime, and purpose are required.' });
+    }
+
+    // Ensure the lab/hall belongs to the user's university
+    const [resource] = await db
+      .select({ id: resources.id })
+      .from(resources)
+      .where(and(eq(resources.id, Number(resourceId)), eq(resources.universityId, req.user.universityId)));
+
+    if (!resource) {
+      return res.status(404).json({ error: 'Resource not found in your university.' });
     }
 
     const start = new Date(startTime);
@@ -54,7 +65,6 @@ export const createBooking = async (req, res) => {
       return res.status(400).json({ error: 'Invalid time range. endTime must be after startTime.' });
     }
 
-    // Faculty & Admin bookings auto-approve; Student bookings start as PENDING
     const status = ['FACULTY', 'ADMIN'].includes(req.user.role) ? 'APPROVED' : 'PENDING';
 
     const [booking] = await db.insert(bookings).values({
@@ -73,7 +83,6 @@ export const createBooking = async (req, res) => {
       booking,
     });
   } catch (err) {
-    // PostgreSQL Exclusion Constraint Violation (23P01) = Overlapping time slot
     if (err.code === '23P01' || err.cause?.code === '23P01') {
       return res.status(409).json({
         error: 'Time slot conflict! This room/lab is already booked or pending approval for that time range.',
@@ -84,12 +93,12 @@ export const createBooking = async (req, res) => {
   }
 };
 
-// 4. GET MY BOOKINGS (OR ALL UPCOMING BOOKINGS FOR A RESOURCE)
+// 4. GET BOOKINGS (UNIVERSITY-SCOPED)
 export const getBookings = async (req, res) => {
   try {
     const { resourceId } = req.query;
 
-    const conditions = [];
+    const conditions = [eq(resources.universityId, req.user.universityId)];
     if (resourceId) {
       conditions.push(eq(bookings.resourceId, Number(resourceId)));
     } else if (req.user.role === 'STUDENT') {
@@ -108,9 +117,9 @@ export const getBookings = async (req, res) => {
         status: bookings.status,
       })
       .from(bookings)
-      .leftJoin(resources, eq(bookings.resourceId, resources.id))
+      .innerJoin(resources, eq(bookings.resourceId, resources.id))
       .leftJoin(users, eq(bookings.userId, users.id))
-      .where(conditions.length ? and(...conditions) : undefined)
+      .where(and(...conditions))
       .orderBy(desc(bookings.startTime));
 
     res.json({ bookings: list });
@@ -120,34 +129,40 @@ export const getBookings = async (req, res) => {
   }
 };
 
-// 5. APPROVE / REJECT / CANCEL BOOKING
+// 5. APPROVE / REJECT / CANCEL BOOKING (UNIVERSITY-SCOPED)
 export const updateBookingStatus = async (req, res) => {
   try {
     const bookingId = Number(req.params.id);
-    const { status } = req.body; // 'APPROVED', 'REJECTED', or 'CANCELLED'
+    const { status } = req.body;
 
     if (!['APPROVED', 'REJECTED', 'CANCELLED'].includes(status)) {
       return res.status(400).json({ error: 'Invalid status.' });
     }
 
-    // Students can only cancel their own bookings
     if (req.user.role === 'STUDENT' && status !== 'CANCELLED') {
       return res.status(403).json({ error: 'Students can only cancel their own bookings.' });
     }
 
-    const condition = req.user.role === 'STUDENT'
-      ? and(eq(bookings.id, bookingId), eq(bookings.userId, req.user.id))
-      : eq(bookings.id, bookingId);
+    // Verify booking belongs to a resource in the user's university
+    const [existing] = await db
+      .select({ id: bookings.id, userId: bookings.userId })
+      .from(bookings)
+      .innerJoin(resources, eq(bookings.resourceId, resources.id))
+      .where(and(eq(bookings.id, bookingId), eq(resources.universityId, req.user.universityId)));
+
+    if (!existing) {
+      return res.status(404).json({ error: 'Booking not found in your university.' });
+    }
+
+    if (req.user.role === 'STUDENT' && existing.userId !== req.user.id) {
+      return res.status(403).json({ error: 'You can only cancel your own bookings.' });
+    }
 
     const [updated] = await db
       .update(bookings)
       .set({ status })
-      .where(condition)
+      .where(eq(bookings.id, bookingId))
       .returning();
-
-    if (!updated) {
-      return res.status(404).json({ error: 'Booking not found or unauthorized.' });
-    }
 
     res.json({ message: `Booking ${status.toLowerCase()}.`, booking: updated });
   } catch (err) {

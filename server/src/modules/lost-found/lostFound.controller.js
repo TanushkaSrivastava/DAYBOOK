@@ -3,7 +3,7 @@ import { db } from '../../config/db.js';
 import { lostFoundItems, users } from '../../db/schema.js';
 import { uploadToCloudinary } from '../../config/cloudinary.js';
 
-// 1. REPORT LOST OR FOUND ITEM + AUTO-MATCH SUGGESTIONS
+// 1. REPORT LOST OR FOUND ITEM + UNIVERSITY-SCOPED AUTO-MATCH SUGGESTIONS
 export const reportItem = async (req, res) => {
   try {
     const { type, title, description, location } = req.body;
@@ -23,6 +23,7 @@ export const reportItem = async (req, res) => {
     }
 
     const [item] = await db.insert(lostFoundItems).values({
+      universityId: req.user.universityId,
       userId: req.user.id,
       type: upperType,
       title,
@@ -31,7 +32,7 @@ export const reportItem = async (req, res) => {
       imageUrl,
     }).returning();
 
-    // Auto-suggest opposite-type unresolved items matching title or location keywords
+    // Auto-suggest opposite-type unresolved items within the SAME university only
     const oppositeType = upperType === 'LOST' ? 'FOUND' : 'LOST';
     const keyword = title.split(' ')[0];
     const potentialMatches = await db
@@ -39,6 +40,7 @@ export const reportItem = async (req, res) => {
       .from(lostFoundItems)
       .where(
         and(
+          eq(lostFoundItems.universityId, req.user.universityId),
           eq(lostFoundItems.type, oppositeType),
           eq(lostFoundItems.isResolved, false),
           or(
@@ -60,11 +62,11 @@ export const reportItem = async (req, res) => {
   }
 };
 
-// 2. LIST & FILTER ITEMS
+// 2. LIST & FILTER ITEMS (UNIVERSITY-SCOPED)
 export const getItems = async (req, res) => {
   try {
     const { type, resolved, search } = req.query;
-    const conditions = [];
+    const conditions = [eq(lostFoundItems.universityId, req.user.universityId)];
 
     if (type) conditions.push(eq(lostFoundItems.type, type.toUpperCase()));
     if (resolved !== undefined) conditions.push(eq(lostFoundItems.isResolved, resolved === 'true'));
@@ -91,7 +93,7 @@ export const getItems = async (req, res) => {
       })
       .from(lostFoundItems)
       .leftJoin(users, eq(lostFoundItems.userId, users.id))
-      .where(conditions.length ? and(...conditions) : undefined)
+      .where(and(...conditions))
       .orderBy(desc(lostFoundItems.createdAt));
 
     res.json({ items });
@@ -101,13 +103,16 @@ export const getItems = async (req, res) => {
   }
 };
 
-// 3. MARK ITEM RESOLVED (REPORTER OR ADMIN)
+// 3. MARK ITEM RESOLVED (REPORTER OR ADMIN - SAME UNIVERSITY ONLY)
 export const resolveItem = async (req, res) => {
   try {
     const itemId = Number(req.params.id);
-    const [existing] = await db.select().from(lostFoundItems).where(eq(lostFoundItems.id, itemId));
+    const [existing] = await db
+      .select()
+      .from(lostFoundItems)
+      .where(and(eq(lostFoundItems.id, itemId), eq(lostFoundItems.universityId, req.user.universityId)));
 
-    if (!existing) return res.status(404).json({ error: 'Item not found.' });
+    if (!existing) return res.status(404).json({ error: 'Item not found in your university.' });
     if (existing.userId !== req.user.id && req.user.role !== 'ADMIN') {
       return res.status(403).json({ error: 'Only the original reporter or an Admin can resolve this item.' });
     }
